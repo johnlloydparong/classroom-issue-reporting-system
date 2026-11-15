@@ -2,14 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+// PROJECT 7 — CLASSROOM ISSUE REPORTING SYSTEM
+// WEEK 15 — INTEGRATION TESTING AND SECURITY HARDENING
+// Controlled classroom demonstration only.
+
 import 'package:dart_jsonwebtoken/dart_jsonwebtoken.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
-
-// PROJECT 7 — CLASSROOM ISSUE REPORTING SYSTEM
-// WEEK 14 — AUTHENTICATION AND ROLE-BASED AUTHORIZATION
-// Controlled classroom prototype only.
 
 // ==================================================
 // 1. DATA AND AUTOMATION SETTINGS
@@ -24,6 +24,9 @@ int noticeSequence = 1;
 
 const maxAttempts = 3;
 const retryDelay = Duration(seconds: 5);
+
+const maxRequestBytes = 8192;
+const maxAuditEntries = 1000;
 
 // ==================================================
 // 2. AUTHENTICATION CONFIGURATION
@@ -48,7 +51,9 @@ final demoAccounts = <String, Map<String, String>>{
 
 void validateAuthConfig() {
   if (jwtSecret.length < 32) {
-    throw StateError('JWT_SECRET must contain at least 32 characters.');
+    throw StateError(
+      'JWT_SECRET must contain at least 32 characters.',
+    );
   }
 
   final usernames = <String>{};
@@ -58,11 +63,15 @@ void validateAuthConfig() {
     final password = account['password'] ?? '';
 
     if (username.isEmpty || password.isEmpty) {
-      throw StateError('Missing demo account configuration.');
+      throw StateError(
+        'Missing demonstration account configuration.',
+      );
     }
 
     if (!usernames.add(username)) {
-      throw StateError('Demo usernames must be unique.');
+      throw StateError(
+        'Demonstration usernames must be unique.',
+      );
     }
   }
 }
@@ -71,9 +80,16 @@ void validateAuthConfig() {
 // 3. COMMON HELPERS
 // ==================================================
 
-String now() => DateTime.now().toUtc().toIso8601String();
+String now() {
+  return DateTime.now().toUtc().toIso8601String();
+}
 
-void logEvent(String event, Map<String, dynamic> details) {
+void logEvent(
+  String event,
+  Map<String, dynamic> details,
+) {
+  // Log approved event metadata only.
+  // Never pass passwords, tokens, or authorization headers.
   final entry = <String, dynamic>{
     'time': now(),
     'event': event,
@@ -81,26 +97,70 @@ void logEvent(String event, Map<String, dynamic> details) {
   };
 
   audit.add(entry);
+
+  // Prevent unlimited in-memory audit growth.
+  if (audit.length > maxAuditEntries) {
+    audit.removeRange(
+      0,
+      audit.length - maxAuditEntries,
+    );
+  }
+
   stdout.writeln(jsonEncode(entry));
 }
 
-Response jsonResponse(Object value, {int status = 200}) {
+Response jsonResponse(
+  Object value, {
+  int status = 200,
+}) {
   return Response(
     status,
     body: jsonEncode(value),
     headers: {
-      'content-type': 'application/json',
+      'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
     },
   );
 }
 
-Future<Map<String, dynamic>?> readMap(Request request) async {
-  try {
-    final value = jsonDecode(await request.readAsString());
+// ==================================================
+// 4. WEEK 15 HARDENING:
+//    LIMIT REQUEST SIZE AND HANDLE JSON SAFELY
+// ==================================================
 
-    if (value is Map<String, dynamic>) {
-      return value;
+class RequestTooLargeException implements Exception {
+  const RequestTooLargeException();
+}
+
+Future<Map<String, dynamic>?> readMap(
+  Request request,
+) async {
+  // WEEK 15 HARDENING IMPROVEMENT 2
+  // Reject oversized requests before processing JSON.
+
+  final declaredLength = request.contentLength;
+
+  if (declaredLength != null && declaredLength > maxRequestBytes) {
+    throw const RequestTooLargeException();
+  }
+
+  final bytes = <int>[];
+
+  await for (final chunk in request.read()) {
+    if (bytes.length + chunk.length > maxRequestBytes) {
+      throw const RequestTooLargeException();
+    }
+
+    bytes.addAll(chunk);
+  }
+
+  try {
+    final text = utf8.decode(bytes);
+    final decoded = jsonDecode(text);
+
+    if (decoded is Map<String, dynamic>) {
+      return decoded;
     }
   } catch (_) {
     return null;
@@ -108,6 +168,53 @@ Future<Map<String, dynamic>?> readMap(Request request) async {
 
   return null;
 }
+
+// ==================================================
+// 5. WEEK 15 HARDENING:
+//    SAFE SERVER ERROR HANDLING
+// ==================================================
+
+Middleware safeErrorMiddleware() {
+  return (Handler inner) {
+    return (Request request) async {
+      try {
+        return await inner(request);
+      } on RequestTooLargeException {
+        logEvent('request_rejected', {
+          'reason': 'request_too_large',
+          'path': '/${request.url.path}',
+        });
+
+        return jsonResponse(
+          {
+            'error': 'Request exceeds the allowed size.',
+          },
+          status: 413,
+        );
+      } catch (_) {
+        // WEEK 15 HARDENING IMPROVEMENT 3
+        // Do not reveal stack traces or internal details
+        // to the user.
+
+        logEvent('server_error', {
+          'path': '/${request.url.path}',
+          'reason': 'unexpected_error',
+        });
+
+        return jsonResponse(
+          {
+            'error': 'The server could not complete the request.',
+          },
+          status: 500,
+        );
+      }
+    };
+  };
+}
+
+// ==================================================
+// 6. ISSUE HELPERS
+// ==================================================
 
 Map<String, dynamic>? findIssue(String id) {
   for (final issue in issues) {
@@ -123,17 +230,20 @@ String teamFor(String category) {
   switch (category) {
     case 'Electrical':
       return 'Electrical Team';
+
     case 'Furniture':
       return 'Carpentry Team';
+
     case 'Cleaning':
       return 'Custodial Team';
+
     default:
       return 'Facilities Team';
   }
 }
 
 // ==================================================
-// 4. JWT CREATION
+// 7. JWT CREATION
 // ==================================================
 
 Map<String, dynamic> createLoginToken(
@@ -141,7 +251,10 @@ Map<String, dynamic> createLoginToken(
   String role,
 ) {
   final current = DateTime.now().toUtc();
-  final expiration = current.add(const Duration(minutes: 15));
+
+  final expiration = current.add(
+    const Duration(minutes: 15),
+  );
 
   final jwt = JWT({
     'sub': username,
@@ -164,10 +277,12 @@ Map<String, dynamic> createLoginToken(
 }
 
 // ==================================================
-// 5. JWT VERIFICATION
+// 8. JWT VERIFICATION
 // ==================================================
 
-Map<String, dynamic>? verifyToken(Request request) {
+Map<String, dynamic>? verifyToken(
+  Request request,
+) {
   final authorization = request.headers['authorization'];
 
   if (authorization == null || !authorization.startsWith('Bearer ')) {
@@ -181,8 +296,10 @@ Map<String, dynamic>? verifyToken(Request request) {
   }
 
   try {
-    // Verify signature and standard JWT validity checks.
-    final jwt = JWT.verify(token, SecretKey(jwtSecret));
+    final jwt = JWT.verify(
+      token,
+      SecretKey(jwtSecret),
+    );
 
     final payload = jwt.payload;
 
@@ -220,36 +337,59 @@ Map<String, dynamic>? verifyToken(Request request) {
 }
 
 // ==================================================
-// 6. ROLE-BASED AUTHORIZATION
+// 9. ROLE-BASED AUTHORIZATION
 // ==================================================
 
-Set<String> allowedRoles(String method, String path) {
+Set<String> allowedRoles(
+  String method,
+  String path,
+) {
   if (method == 'GET' && path == '/issues') {
-    return {'admin', 'reporter', 'staff'};
+    return {
+      'admin',
+      'reporter',
+      'staff',
+    };
   }
 
   if (method == 'POST' && path == '/issues') {
-    return {'admin', 'reporter'};
+    return {
+      'admin',
+      'reporter',
+    };
   }
 
   if (method == 'PATCH' && path.startsWith('/issues/')) {
-    return {'admin', 'staff'};
+    return {
+      'admin',
+      'staff',
+    };
   }
 
   if (method == 'GET' && path == '/notifications') {
-    return {'admin', 'staff'};
+    return {
+      'admin',
+      'staff',
+    };
   }
 
   if (method == 'GET' && path == '/summary') {
-    return {'admin', 'staff'};
+    return {
+      'admin',
+      'staff',
+    };
   }
 
   if (method == 'GET' && path == '/logs') {
-    return {'admin'};
+    return {
+      'admin',
+    };
   }
 
   if (method == 'POST' && path == '/worker/run') {
-    return {'admin'};
+    return {
+      'admin',
+    };
   }
 
   return {};
@@ -260,7 +400,7 @@ Middleware authenticationMiddleware() {
     return (Request request) async {
       final path = '/${request.url.path}';
 
-      // Health and login routes are public.
+      // Public endpoints
       if (path == '/health' || path == '/login') {
         return inner(request);
       }
@@ -274,13 +414,19 @@ Middleware authenticationMiddleware() {
         });
 
         return jsonResponse(
-          {'error': 'Authentication required or token invalid'},
+          {
+            'error': 'Authentication required or token invalid',
+          },
           status: 401,
         );
       }
 
       final role = user['role'] as String;
-      final roles = allowedRoles(request.method, path);
+
+      final roles = allowedRoles(
+        request.method,
+        path,
+      );
 
       if (!roles.contains(role)) {
         logEvent('authorization_denied', {
@@ -289,20 +435,26 @@ Middleware authenticationMiddleware() {
         });
 
         return jsonResponse(
-          {'error': 'Access forbidden for this role'},
+          {
+            'error': 'Access forbidden for this role',
+          },
           status: 403,
         );
       }
 
-      return inner(request.change(context: {
-        'user': user,
-      }));
+      return inner(
+        request.change(
+          context: {
+            'user': user,
+          },
+        ),
+      );
     };
   };
 }
 
 // ==================================================
-// 7. WEEK 13 — NOTIFICATION QUEUE
+// 10. WEEK 13 — NOTIFICATION QUEUE
 // ==================================================
 
 void enqueue(
@@ -335,7 +487,9 @@ Future<void> processQueue() async {
       continue;
     }
 
-    final next = DateTime.parse(notice['nextAttempt'] as String);
+    final next = DateTime.parse(
+      notice['nextAttempt'] as String,
+    );
 
     if (next.isAfter(current)) {
       continue;
@@ -383,7 +537,7 @@ Future<void> processQueue() async {
 }
 
 // ==================================================
-// 8. WEEK 13 — AGING ESCALATION
+// 11. WEEK 13 — AGING ESCALATION
 // ==================================================
 
 void processAging() {
@@ -394,14 +548,20 @@ void processAging() {
       continue;
     }
 
-    final createdAt = DateTime.parse(issue['createdAt'] as String);
+    final createdAt = DateTime.parse(
+      issue['createdAt'] as String,
+    );
+
     final age = current.difference(createdAt);
 
     if (age.inSeconds >= 60 && issue['alertSent'] != true) {
       issue['alertSent'] = true;
       issue['escalated'] = true;
 
-      enqueue(issue['id'] as int, 'aging_escalation');
+      enqueue(
+        issue['id'] as int,
+        'aging_escalation',
+      );
 
       logEvent('issue_escalated', {
         'issueId': issue['id'],
@@ -411,7 +571,7 @@ void processAging() {
 }
 
 // ==================================================
-// 9. MAIN SERVER
+// 12. MAIN SERVER
 // ==================================================
 
 Future<void> main() async {
@@ -419,7 +579,10 @@ Future<void> main() async {
 
   final router = Router();
 
-  // HEALTH
+  // ------------------------------------------------
+  // HEALTH CHECK
+  // ------------------------------------------------
+
   router.get('/health', (Request request) {
     return jsonResponse({
       'status': 'ok',
@@ -427,13 +590,22 @@ Future<void> main() async {
     });
   });
 
+  // ------------------------------------------------
   // LOGIN
+  // ------------------------------------------------
+
   router.post('/login', (Request request) async {
     final body = await readMap(request);
 
     if (body == null) {
+      logEvent('login_validation_rejected', {
+        'reason': 'invalid_json',
+      });
+
       return jsonResponse(
-        {'error': 'Invalid login request'},
+        {
+          'error': 'Invalid login information',
+        },
         status: 400,
       );
     }
@@ -441,12 +613,28 @@ Future<void> main() async {
     final username = body['username'];
     final password = body['password'];
 
-    if (username is! String || password is! String) {
+    // WEEK 15 HARDENING IMPROVEMENT 1
+    // Check invalid, empty, or oversized credentials.
+
+    if (username is! String ||
+        password is! String ||
+        username.trim().isEmpty ||
+        password.isEmpty ||
+        username.length > 100 ||
+        password.length > 128) {
+      logEvent('login_validation_rejected', {
+        'reason': 'invalid_login_input',
+      });
+
       return jsonResponse(
-        {'error': 'Invalid username or password'},
-        status: 401,
+        {
+          'error': 'Invalid login information',
+        },
+        status: 400,
       );
     }
+
+    // Verify demo user account.
 
     for (final entry in demoAccounts.entries) {
       final account = entry.value;
@@ -457,7 +645,10 @@ Future<void> main() async {
         });
 
         return jsonResponse(
-          createLoginToken(username, entry.key),
+          createLoginToken(
+            username,
+            entry.key,
+          ),
         );
       }
     }
@@ -467,31 +658,59 @@ Future<void> main() async {
     });
 
     return jsonResponse(
-      {'error': 'Invalid username or password'},
+      {
+        'error': 'Invalid username or password',
+      },
       status: 401,
     );
   });
 
-  // GET ISSUES
+  // ------------------------------------------------
+  // GET CLASSROOM ISSUES
+  // ------------------------------------------------
+
   router.get('/issues', (Request request) {
     return jsonResponse(issues);
   });
 
-  // CREATE ISSUE
+  // ------------------------------------------------
+  // CREATE CLASSROOM ISSUE
+  // ------------------------------------------------
+
   router.post('/issues', (Request request) async {
     final body = await readMap(request);
 
     if (body == null) {
       return jsonResponse(
-        {'error': 'Invalid JSON object'},
+        {
+          'error': 'Invalid JSON object',
+        },
         status: 400,
       );
     }
 
-    final room = (body['room'] ?? '').toString().trim();
-    final title = (body['title'] ?? '').toString().trim();
-    final description = (body['description'] ?? '').toString().trim();
-    final category = (body['category'] ?? '').toString().trim();
+    // WEEK 15 HARDENING
+    // Accept text fields only.
+
+    if (body['room'] is! String ||
+        body['title'] is! String ||
+        body['description'] is! String ||
+        body['category'] is! String) {
+      return jsonResponse(
+        {
+          'error': 'Invalid classroom issue information',
+        },
+        status: 400,
+      );
+    }
+
+    final room = (body['room'] as String).trim();
+
+    final title = (body['title'] as String).trim();
+
+    final description = (body['description'] as String).trim();
+
+    final category = (body['category'] as String).trim();
 
     const categories = {
       'Electrical',
@@ -508,7 +727,9 @@ Future<void> main() async {
         title.length > 120 ||
         description.length > 1000) {
       return jsonResponse(
-        {'error': 'Invalid classroom issue information'},
+        {
+          'error': 'Invalid classroom issue information',
+        },
         status: 400,
       );
     }
@@ -549,9 +770,14 @@ Future<void> main() async {
 
     issues.add(issue);
 
+    // Simulated delivery mode.
     final requestedMode = body['deliveryMode'];
 
-    final mode = {'normal', 'transient', 'permanent'}.contains(requestedMode)
+    final mode = {
+      'normal',
+      'transient',
+      'permanent',
+    }.contains(requestedMode)
         ? requestedMode.toString()
         : 'normal';
 
@@ -566,10 +792,16 @@ Future<void> main() async {
       'team': issue['assignedTeam'],
     });
 
-    return jsonResponse(issue, status: 201);
+    return jsonResponse(
+      issue,
+      status: 201,
+    );
   });
 
+  // ------------------------------------------------
   // UPDATE ISSUE STATUS
+  // ------------------------------------------------
+
   router.patch('/issues/<id>', (
     Request request,
     String id,
@@ -578,25 +810,46 @@ Future<void> main() async {
 
     if (issue == null) {
       return jsonResponse(
-        {'error': 'Issue not found'},
+        {
+          'error': 'Issue not found',
+        },
         status: 404,
       );
     }
 
     final body = await readMap(request);
-    final status = body?['status'];
+
+    if (body == null) {
+      return jsonResponse(
+        {
+          'error': 'Invalid JSON object',
+        },
+        status: 400,
+      );
+    }
+
+    final status = body['status'];
 
     const transitions = {
-      'assigned': {'in_progress'},
-      'in_progress': {'resolved'},
-      'resolved': {'closed', 'in_progress'},
+      'assigned': {
+        'in_progress',
+      },
+      'in_progress': {
+        'resolved',
+      },
+      'resolved': {
+        'closed',
+        'in_progress',
+      },
       'closed': <String>{},
     };
 
     if (status is! String ||
         !(transitions[issue['status']] ?? <String>{}).contains(status)) {
       return jsonResponse(
-        {'error': 'Invalid status transition'},
+        {
+          'error': 'Invalid status transition',
+        },
         status: 400,
       );
     }
@@ -609,24 +862,41 @@ Future<void> main() async {
       'status': status,
     });
 
-    enqueue(issue['id'] as int, 'status_$status');
+    enqueue(
+      issue['id'] as int,
+      'status_$status',
+    );
 
     return jsonResponse(issue);
   });
 
-  // NOTIFICATIONS
-  router.get('/notifications', (Request request) {
+  // ------------------------------------------------
+  // NOTIFICATION QUEUE
+  // ------------------------------------------------
+
+  router.get('/notifications', (
+    Request request,
+  ) {
     return jsonResponse(notifications);
   });
 
+  // ------------------------------------------------
   // AUDIT LOGS
+  // ------------------------------------------------
+
   router.get('/logs', (Request request) {
     return jsonResponse(audit);
   });
 
-  // WORKER
-  router.post('/worker/run', (Request request) async {
+  // ------------------------------------------------
+  // MANUAL WORKER
+  // ------------------------------------------------
+
+  router.post('/worker/run', (
+    Request request,
+  ) async {
     processAging();
+
     await processQueue();
 
     return jsonResponse({
@@ -635,13 +905,23 @@ Future<void> main() async {
     });
   });
 
-  // SUMMARY
+  // ------------------------------------------------
+  // DASHBOARD SUMMARY
+  // ------------------------------------------------
+
   router.get('/summary', (Request request) {
     return jsonResponse({
       'total': issues.length,
-      'unresolved': issues.where((x) => x['status'] != 'closed').length,
-      'manualReview':
-          notifications.where((x) => x['status'] == 'manual_review').length,
+      'unresolved': issues
+          .where(
+            (x) => x['status'] != 'closed',
+          )
+          .length,
+      'manualReview': notifications
+          .where(
+            (x) => x['status'] == 'manual_review',
+          )
+          .length,
       'teams': [
         'Electrical Team',
         'Carpentry Team',
@@ -652,16 +932,21 @@ Future<void> main() async {
           'team': team,
           'unresolved': issues
               .where(
-                  (x) => x['assignedTeam'] == team && x['status'] != 'closed')
+                (x) => x['assignedTeam'] == team && x['status'] != 'closed',
+              )
               .length,
         };
       }).toList(),
     });
   });
 
+  // ------------------------------------------------
   // MIDDLEWARE
+  // ------------------------------------------------
+
   final handler = Pipeline()
       .addMiddleware(corsMiddleware())
+      .addMiddleware(safeErrorMiddleware())
       .addMiddleware(authenticationMiddleware())
       .addMiddleware(logRequests())
       .addHandler(router.call);
@@ -676,20 +961,32 @@ Future<void> main() async {
     'url': 'http://${server.address.host}:${server.port}',
   });
 
-  Timer.periodic(const Duration(seconds: 5), (_) {
-    processAging();
-    processQueue();
-  });
+  // Process retries and aging every 5 seconds.
+  Timer.periodic(
+    const Duration(seconds: 5),
+    (_) {
+      processAging();
+      processQueue();
+    },
+  );
 
-  Timer.periodic(const Duration(minutes: 1), (_) {
-    logEvent('daily_summary_demo', {
-      'unresolved': issues.where((x) => x['status'] != 'closed').length,
-    });
-  });
+  // Periodic demonstration summary.
+  Timer.periodic(
+    const Duration(minutes: 1),
+    (_) {
+      logEvent('daily_summary_demo', {
+        'unresolved': issues
+            .where(
+              (x) => x['status'] != 'closed',
+            )
+            .length,
+      });
+    },
+  );
 }
 
 // ==================================================
-// 10. CORS CONFIGURATION
+// 13. CORS CONFIGURATION
 // ==================================================
 
 const corsHeaders = <String, String>{
@@ -702,7 +999,10 @@ Middleware corsMiddleware() {
   return (Handler inner) {
     return (Request request) async {
       if (request.method == 'OPTIONS') {
-        return Response.ok('', headers: corsHeaders);
+        return Response.ok(
+          '',
+          headers: corsHeaders,
+        );
       }
 
       final response = await inner(request);
