@@ -1,0 +1,179 @@
+﻿openapi: 3.0.3
+
+info:
+  title: Classroom Issue Reporting System API
+  version: 1.0.0
+  description: |
+    Week 17 API documentation for the local Dart Shelf prototype.
+    Request and response details require final source-code review.
+    This specification does not imply production readiness.
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development backend
+
+tags:
+  - name: Health
+  - name: Authentication
+  - name: Issues
+  - name: Notifications
+  - name: Administration
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Check backend health
+      responses:
+        '200':
+          description: Health response
+
+  /login:
+    post:
+      tags: [Authentication]
+      summary: Authenticate a demonstration user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+                  format: password
+              required:
+                - username
+                - password
+      responses:
+        '200':
+          description: Successful authentication
+        '400':
+          description: Invalid request
+        '401':
+          description: Authentication rejected
+
+  /issues:
+    get:
+      tags: [Issues]
+      summary: Retrieve classroom issues
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Classroom issue records
+        '401':
+          description: Authentication required
+    post:
+      tags: [Issues]
+      summary: Submit a classroom issue
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueSubmission'
+      responses:
+        '201':
+          description: Issue created
+        '400':
+          description: Invalid input
+        '401':
+          description: Authentication required
+
+  /issues/{id}:
+    patch:
+      tags: [Issues]
+      summary: Update classroom issue status
+      description: Role-restricted operation; reporter access is forbidden.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+      responses:
+        '200':
+          description: Update processed
+        '401':
+          description: Authentication required
+        '403':
+          description: Insufficient permission
+
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: Retrieve notification information
+      description: Verify response schema and permissions against server.dart.
+      responses:
+        '200':
+          description: Notification response
+
+  /logs:
+    get:
+      tags: [Administration]
+      summary: Retrieve application logs
+      description: Verify response schema and permissions against server.dart.
+      responses:
+        '200':
+          description: Log response
+
+  /worker/run:
+    post:
+      tags: [Notifications]
+      summary: Run notification processing worker
+      description: Verify worker permissions and response against server.dart.
+      responses:
+        '200':
+          description: Worker response
+
+  /summary:
+    get:
+      tags: [Administration]
+      summary: Retrieve issue summary
+      description: Verify summary fields and permissions against server.dart.
+      responses:
+        '200':
+          description: Summary response
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    IssueSubmission:
+      type: object
+      properties:
+        room:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        category:
+          type: string
+        deliveryMode:
+          type: string
+      required:
+        - room
+        - title
+        - description
+        - category
